@@ -19,10 +19,29 @@
       <input class="input" name="name" value="{{.Form.Name}}" required autofocus placeholder="Contact form">
     </label>
     <label class="field">
-      <span>Notify address</span>
+      <span>Primary notify address</span>
       <input class="input" type="email" name="email_to" value="{{.Form.EmailTo}}" placeholder="you@example.com">
       <span class="form-hint">Leave empty to store submissions without emailing anyone.</span>
     </label>
+    <div class="field" id="notify-list">
+      <span>Additional notify addresses</span>
+      <span class="form-hint">Each address gets its own email. Add one now or on the edit page later.</span>
+      <template id="notify-row-template">
+        <div class="notify-row input-row" style="margin-top:6px">
+          <input class="input" type="email" name="notify_emails" value="" placeholder="another@example.com">
+          <button class="btn btn-quiet btn-34 btn-remove" type="button" data-remove-row>Remove</button>
+        </div>
+      </template>
+      <div class="notify-row input-row" style="margin-top:6px">
+        <input class="input" type="email" name="notify_emails" value="" placeholder="another@example.com">
+        <button class="btn btn-quiet btn-34 btn-remove" type="button" data-remove-row>Remove</button>
+      </div>
+      <button class="btn btn-ghost" type="button" data-add-row
+              data-list="notify-list" data-template="notify-row-template" data-input="input[type=email]"
+              style="margin-top:6px;align-self:flex-start">
+        <svg class="i" style="font-size:14px"><use href="#ph-plus"/></svg>Add address
+      </button>
+    </div>
     <label class="field">
       <span>Redirect after submit</span>
       <input class="input" name="redirect" value="{{.Form.Redirect}}" placeholder="https://yoursite.com/thanks">

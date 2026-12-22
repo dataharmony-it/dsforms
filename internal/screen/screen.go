@@ -20,7 +20,9 @@
 package screen
 
 import (
+	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/barancezayirli/dsforms/internal/screen/internal/addr"
 	"github.com/barancezayirli/dsforms/internal/screen/internal/repeat"
@@ -49,6 +51,13 @@ const DefaultThreshold = score.DefaultThreshold
 const (
 	MinThreshold = 1
 	MaxThreshold = 20
+
+	// ThresholdOff is the per-form sentinel for "content scoring disabled".
+	// It lives in the form's existing spam_threshold column; 0 still means
+	// "inherit the instance default", so a negative value is free to carry this
+	// meaning without a migration. Decide never sees it: the handler resolves it
+	// to Input.Disabled and passes a normal numeric threshold.
+	ThresholdOff = -1
 )
 
 // Rule kinds and types. These strings are also the CHECK constraint values on
@@ -167,6 +176,42 @@ func CheckRules(rs []Rule) []RuleProblem {
 	return out
 }
 
+// IgnoredFields names submitted fields excluded from content scoring for one
+// form. Matching is byte-exact and case-sensitive: HTTP field names are
+// case-sensitive, so email and Email can coexist in one submission and folding
+// case would hand a submitter a variant key that escapes scoring. An ignored
+// field is still stored and still visible to operator rules; only the scorer
+// skips it.
+type IgnoredFields []string
+
+// NormalizeIgnoredFields trims, drops empty entries, deduplicates and sorts the
+// operator-supplied list. It never lowercases, folds case, expands wildcards or
+// prefixes: every entry is one exact observed field name.
+func NormalizeIgnoredFields(in []string) IgnoredFields {
+	seen := make(map[string]bool, len(in))
+	out := make(IgnoredFields, 0, len(in))
+	for _, v := range in {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// Contains reports whether name is excluded from content scoring.
+func (f IgnoredFields) Contains(name string) bool {
+	for _, v := range f {
+		if v == name {
+			return true
+		}
+	}
+	return false
+}
+
 // Input is everything the decision needs.
 type Input struct {
 	FormID    string
@@ -174,6 +219,13 @@ type Input struct {
 	IP        string
 	Rules     []Rule
 	Threshold int
+
+	// Disabled turns off content scoring and threshold holds for this form.
+	// Operator allow/block rules and sender validation still apply.
+	Disabled bool
+
+	// IgnoredFields excludes named fields from content scoring only.
+	IgnoredFields IgnoredFields
 }
 
 // Verdict is everything the decision produced.
@@ -304,7 +356,28 @@ func decide(in Input, repeated bool) Verdict {
 		}
 
 	default:
-		sc, signals := score.DetailWith(in.Fields, rules.Keywords(in.Rules))
+		// Disabled turns off content scoring and threshold holds, not the
+		// operator's own block rule (handled above) or sender validation
+		// (handled by the caller). The repeat-IP tally is still recorded by
+		// Decide, so re-enabling does not lose its history.
+		if in.Disabled {
+			return Verdict{Threshold: in.Threshold}
+		}
+
+		// Filter a copy: rules.Match above already saw every field, and the
+		// caller still stores the unfiltered map. Only the scorer gets the
+		// reduced view. An ignored field is dropped before it can contribute
+		// any signal or any link count.
+		fields := in.Fields
+		if len(in.IgnoredFields) > 0 {
+			fields = make(map[string]string, len(in.Fields))
+			for key, value := range in.Fields {
+				if !in.IgnoredFields.Contains(key) {
+					fields[key] = value
+				}
+			}
+		}
+		sc, signals := score.DetailWith(fields, rules.Keywords(in.Rules))
 		if repeated {
 			// Repeat-IP is stateful and lives outside the scorer, so it is
 			// stamped here. Weighted at the threshold so it holds on its own —

@@ -34,6 +34,7 @@ type QuarantineStore interface {
 	HeldSubmissions(forms store.FormScope, limit, offset int) ([]store.Submission, error)
 	ListFilterRules() ([]screen.Rule, error)
 	ListForms(forms store.FormScope) ([]store.FormSummary, error)
+	ListNotifyEmails(formID string) ([]string, error)
 	MarkNotified(id string) error
 	RestoreSubmission(id string) (store.Submission, error)
 	SubmissionSignals(submissionID string) ([]store.SpamSignal, error)
@@ -306,10 +307,14 @@ func (h *QuarantineHandler) Restore(w http.ResponseWriter, r *http.Request) {
 		// The hold withheld both deliveries, so the restore owes both. deliver
 		// attempts them independently — shared with the submit path precisely so
 		// the two cannot drift again.
+		notifyEmails, err := h.Store.ListNotifyEmails(form.ID)
+		if err != nil {
+			log.Printf("quarantine: restore: reading notify emails for form %s: %v", form.ID, err)
+		}
 		go safe.Do("quarantine: restore", func() {
 			// notified records delivery, not intent, so it is set only when the
 			// email actually went.
-			if deliver("quarantine: restore", h.Notifier, h.Webhook, form, sub) {
+			if deliver("quarantine: restore", h.Notifier, h.Webhook, form, sub, notifyEmails) {
 				if err := h.Store.MarkNotified(sub.ID); err != nil {
 					log.Printf("quarantine: mark notified %s: %v", sub.ID, err)
 				}

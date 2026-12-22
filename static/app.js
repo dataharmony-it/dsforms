@@ -317,6 +317,30 @@
       return;
     }
 
+    // Add another row to a repeatable field (notify addresses, CORS origins).
+    // The server already renders a working empty row, so this is enhancement:
+    // cloning the hidden prototype keeps the input and remove button in sync.
+    if ((el = closest(e.target, '[data-add-row]'))) {
+      e.preventDefault();
+      var list = document.getElementById(el.getAttribute('data-list'));
+      var proto = document.getElementById(el.getAttribute('data-template'));
+      if (list && proto && proto.content) {
+        list.insertBefore(proto.content.cloneNode(true), el);
+        var added = $$(el.getAttribute('data-input') || 'input', list);
+        if (added.length) added[added.length - 1].focus();
+      }
+      return;
+    }
+
+    // Drop one row immediately. Only surviving inputs are posted, so saving
+    // replaces the stored list with what is left on screen.
+    if ((el = closest(e.target, '[data-remove-row]'))) {
+      e.preventDefault();
+      var row = closest(el, '.input-row');
+      if (row && row.parentNode) row.parentNode.removeChild(row);
+      return;
+    }
+
     // A click anywhere on a submission row opens it, except on a control that
     // has its own job (a checkbox, one of the row's action buttons).
     if ((el = closest(e.target, '[data-row-open]'))) {

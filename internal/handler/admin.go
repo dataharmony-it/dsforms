@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	netmail "net/mail"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,10 +34,12 @@ type AdminStore interface {
 	DeleteForm(id string) error
 	DeleteSubmission(id string) error
 	DeleteSubmissions(formID string, ids []string) error
+	FormFieldKeys(formID string) ([]string, error)
 	GetForm(id string) (store.Form, error)
 	GetSubmission(id string) (store.Submission, error)
 	HeldCountForForm(formID string) (int, error)
 	ListForms(forms store.FormScope) ([]store.FormSummary, error)
+	ListNotifyEmails(formID string) ([]string, error)
 	ListSubmissions(formID string) ([]store.Submission, error)
 	ListSubmissionsPaged(formID string, limit, offset int) ([]store.Submission, error)
 	MarkAllRead(formID string) error
@@ -45,6 +48,7 @@ type AdminStore interface {
 	PerFormStats(forms store.FormScope) ([]store.FormStats, error)
 	SubmissionSignals(submissionID string) ([]store.SpamSignal, error)
 	SubmissionsPerFormPerDay(days int) (map[string][]int, error)
+	SetNotifyEmails(formID string, emails []string) error
 	UnreadCount(formID string) (int, error)
 	UpdateForm(f store.Form) error
 }
@@ -96,12 +100,91 @@ type formNewData struct {
 	Error string
 }
 
+// fieldOption is one observed submission field rendered as an enable/disable
+// pill. Active is precomputed here rather than in the template: every field
+// starts active and the operator clicks the ones to ignore, which fade.
+type fieldOption struct {
+	Name   string
+	Active bool
+}
+
 // formEditData holds the data passed to form_edit.html.
 type formEditData struct {
 	PageData
-	Form    store.Form
-	BaseURL string
-	Error   string
+	Form         store.Form
+	BaseURL      string
+	NotifyEmails []string      // additional addresses, excluding the primary
+	Ignored      []fieldOption // observed fields excluded from spam scoring
+	Notified     []fieldOption // observed fields excluded from the notification
+	SpamOff      bool          // drives the "spam filtering is off" warning
+	Error        string
+}
+
+// normalizeEmails trims, validates and deduplicates operator-entered addresses.
+// net/mail rejects CR/LF, which also closes header injection at this boundary.
+// primary, when set, is excluded from the extras so nobody gets two copies.
+func normalizeEmails(raw []string, primary string) ([]string, error) {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw)+1)
+	if primary != "" {
+		seen[strings.ToLower(primary)] = true
+	}
+	for _, v := range raw {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if len(v) > 254 {
+			return nil, fmt.Errorf("email address too long: %q", v)
+		}
+		addr, err := netmail.ParseAddress(v)
+		if err != nil || addr.Address != v {
+			return nil, fmt.Errorf("invalid email address: %q", v)
+		}
+		key := strings.ToLower(addr.Address)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, addr.Address)
+	}
+	if len(out) > 10 {
+		return nil, fmt.Errorf("at most 10 additional notify addresses are allowed")
+	}
+	return out, nil
+}
+
+// fieldOptions turns observed field names into pill state. disabled names are
+// the ones the operator switched off; every other field starts active. Both the
+// spam and the notification lists use this same ignore model.
+func fieldOptions(names []string, disabled []string) []fieldOption {
+	set := make(map[string]bool, len(disabled))
+	for _, v := range disabled {
+		set[v] = true
+	}
+	out := make([]fieldOption, 0, len(names))
+	for _, name := range names {
+		out = append(out, fieldOption{Name: name, Active: !set[name]})
+	}
+	return out
+}
+
+// disabledFields reverses the pill form: hidden inputs carry every observed
+// name, and only active pills are posted. Whatever was not checked is ignored.
+// Without the hidden list, "all pills disabled" and "no pills rendered" would
+// both arrive as an empty checkbox set.
+func disabledFields(r *http.Request, observedKey, activeKey string) screen.IgnoredFields {
+	active := make(map[string]bool, len(r.PostForm[activeKey]))
+	for _, name := range r.PostForm[activeKey] {
+		active[name] = true
+	}
+	disabled := make([]string, 0)
+	for _, name := range r.PostForm[observedKey] {
+		if !active[name] {
+			disabled = append(disabled, name)
+		}
+	}
+	return screen.NormalizeIgnoredFields(disabled)
 }
 
 // Dashboard renders the admin dashboard with form list and stats.
@@ -184,10 +267,26 @@ func (h *AdminHandler) NewFormPage(w http.ResponseWriter, r *http.Request) {
 func (h *AdminHandler) CreateForm(w http.ResponseWriter, r *http.Request) {
 
 	name := r.FormValue("name")
-	emailTo := r.FormValue("email_to")
+	emailTo := strings.TrimSpace(r.FormValue("email_to"))
 	redirect := r.FormValue("redirect")
 	webhookURL := r.FormValue("webhook_url")
 	webhookFormat := r.FormValue("webhook_format")
+	extras := r.PostForm["notify_emails"]
+
+	newFormError := func(msg string) {
+		data := formNewData{
+			PageData: h.Shell(w, r, "New Form", "forms"),
+			Form: store.Form{
+				Name: name, EmailTo: emailTo, Redirect: redirect,
+				WebhookURL: webhookURL, WebhookFormat: webhookFormat,
+			},
+			Error: msg,
+		}
+		if err := h.Templates["form_new.html"].ExecuteTemplate(w, "base", data); err != nil {
+			log.Printf("form_new template error: %v", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+		}
+	}
 
 	if name == "" {
 		data := formNewData{
@@ -205,6 +304,20 @@ func (h *AdminHandler) CreateForm(w http.ResponseWriter, r *http.Request) {
 			log.Printf("form_new template error: %v", err)
 			http.Error(w, "internal error", http.StatusInternalServerError)
 		}
+		return
+	}
+
+	primary, err := normalizeEmails([]string{emailTo}, "")
+	if err != nil {
+		newFormError("Notify address: " + err.Error())
+		return
+	}
+	if len(primary) == 1 {
+		emailTo = primary[0]
+	}
+	cleanExtras, err := normalizeEmails(extras, emailTo)
+	if err != nil {
+		newFormError("Additional notify address: " + err.Error())
 		return
 	}
 
@@ -268,6 +381,13 @@ func (h *AdminHandler) CreateForm(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	if len(cleanExtras) > 0 {
+		if err := h.Store.SetNotifyEmails(f.ID, cleanExtras); err != nil {
+			log.Printf("create form: set notify emails %s error: %v", f.ID, err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+	}
 
 	http.Redirect(w, r, "/admin/forms/"+f.ID+"/edit", http.StatusFound)
 }
@@ -287,10 +407,22 @@ func (h *AdminHandler) EditFormPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	extras, err := h.Store.ListNotifyEmails(id)
+	if err != nil {
+		log.Printf("edit form page: list notify emails %s: %v", id, err)
+	}
+	names, err := h.Store.FormFieldKeys(id)
+	if err != nil {
+		log.Printf("edit form page: field keys %s: %v", id, err)
+	}
 	data := formEditData{
-		PageData: h.Shell(w, r, "Edit Form", "forms"),
-		Form:     f,
-		BaseURL:  h.BaseURL,
+		PageData:     h.Shell(w, r, "Edit Form", "forms"),
+		Form:         f,
+		BaseURL:      h.BaseURL,
+		NotifyEmails: extras,
+		Ignored:      fieldOptions(names, f.SpamIgnoredFields),
+		Notified:     fieldOptions(names, f.NotificationIgnoredFields),
+		SpamOff:      f.SpamThreshold == screen.ThresholdOff,
 	}
 
 	if err := h.Templates["form_edit.html"].ExecuteTemplate(w, "base", data); err != nil {
@@ -306,28 +438,20 @@ func (h *AdminHandler) EditFormPage(w http.ResponseWriter, r *http.Request) {
 // overlay what was posted, render with a message — and a redirect check makes
 // three. The overlay matters: re-reading the stored form alone would show the
 // operator their old values beside a complaint about the new ones.
-func (h *AdminHandler) renderFormEditError(w http.ResponseWriter, r *http.Request, id, name, emailTo, redirect, webhookURL, webhookFormat, msg string) {
-	f, err := h.Store.GetForm(id)
+func (h *AdminHandler) renderFormEditError(w http.ResponseWriter, r *http.Request, f store.Form, extras []string, ignored, notified []string, msg string) {
+	names, err := h.Store.FormFieldKeys(f.ID)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			http.Error(w, "form not found", http.StatusNotFound)
-			return
-		}
-		log.Printf("edit form: get form %s error: %v", id, err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		log.Printf("edit form: field keys %s: %v", f.ID, err)
 	}
-	f.Name = name
-	f.EmailTo = emailTo
-	f.Redirect = redirect
-	f.WebhookURL = webhookURL
-	f.WebhookFormat = webhookFormat
-
 	data := formEditData{
-		PageData: h.Shell(w, r, "Edit Form", "forms"),
-		Form:     f,
-		BaseURL:  h.BaseURL,
-		Error:    msg,
+		PageData:     h.Shell(w, r, "Edit Form", "forms"),
+		Form:         f,
+		BaseURL:      h.BaseURL,
+		NotifyEmails: extras,
+		Ignored:      fieldOptions(names, ignored),
+		Notified:     fieldOptions(names, notified),
+		SpamOff:      f.SpamThreshold == screen.ThresholdOff,
+		Error:        msg,
 	}
 	if err := h.Templates["form_edit.html"].ExecuteTemplate(w, "base", data); err != nil {
 		log.Printf("form_edit template error: %v", err)
@@ -340,45 +464,69 @@ func (h *AdminHandler) EditForm(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	name := r.FormValue("name")
-	emailTo := r.FormValue("email_to")
+	emailTo := strings.TrimSpace(r.FormValue("email_to"))
 	redirect := r.FormValue("redirect")
 	webhookURL := r.FormValue("webhook_url")
 	webhookFormat := r.FormValue("webhook_format")
-	// 0 means "inherit the instance default", which is also what an unparseable
-	// or out-of-range value falls back to — never a literal threshold of zero,
-	// which would hold every submission the form ever received.
+
+	// -1 (screen.ThresholdOff) disables content scoring; 0 inherits the
+	// instance default; anything else out of range is treated as inherit, never
+	// as a literal threshold of zero which would hold every submission.
 	spamThreshold := 0
-	if v, err := strconv.Atoi(r.FormValue("spam_threshold")); err == nil && v >= screen.MinThreshold && v <= screen.MaxThreshold {
-		spamThreshold = v
+	if v, err := strconv.Atoi(r.FormValue("spam_threshold")); err == nil {
+		if v == screen.ThresholdOff || (v >= screen.MinThreshold && v <= screen.MaxThreshold) {
+			spamThreshold = v
+		}
+	}
+
+	// Both pill groups use the ignore model: all fields are on unless the
+	// operator switched a pill off. The hidden lists carry names of pills that
+	// are not currently checked, so an all-off group is distinguishable from a
+	// group that was never rendered.
+	ignored := disabledFields(r, "spam_observed_fields", "spam_field_active")
+	notified := disabledFields(r, "notification_observed_fields", "notification_field_active")
+
+	// Build the form first so every validation error re-renders exactly what the
+	// operator typed, not the values already in the database.
+	f := store.Form{
+		ID:                        id,
+		Name:                      name,
+		SpamThreshold:             spamThreshold,
+		SpamIgnoredFields:         ignored,
+		EmailTo:                   emailTo,
+		Redirect:                  redirect,
+		WebhookURL:                webhookURL,
+		WebhookFormat:             webhookFormat,
+		NotificationHeader:        r.FormValue("notification_header"),
+		NotificationMessage:       r.FormValue("notification_message"),
+		NotificationIgnoredFields: notified,
+	}
+
+	// The remove buttons delete rows client-side, so the posted list is the
+	// final set of addresses to store.
+	extras := r.PostForm["notify_emails"]
+
+	fail := func(msg string) {
+		h.renderFormEditError(w, r, f, extras, ignored, notified, msg)
 	}
 
 	if name == "" {
-		f, err := h.Store.GetForm(id)
-		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				http.Error(w, "form not found", http.StatusNotFound)
-				return
-			}
-			log.Printf("edit form: get form %s error: %v", id, err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
-		}
-		f.Name = name
-		f.EmailTo = emailTo
-		f.Redirect = redirect
-		f.WebhookURL = webhookURL
-		f.WebhookFormat = webhookFormat
+		fail("Form name is required.")
+		return
+	}
 
-		data := formEditData{
-			PageData: h.Shell(w, r, "Edit Form", "forms"),
-			Form:     f,
-			BaseURL:  h.BaseURL,
-			Error:    "Form name is required.",
-		}
-		if err := h.Templates["form_edit.html"].ExecuteTemplate(w, "base", data); err != nil {
-			log.Printf("form_edit template error: %v", err)
-			http.Error(w, "internal error", http.StatusInternalServerError)
-		}
+	primary, err := normalizeEmails([]string{emailTo}, "")
+	if err != nil {
+		fail("Notify address: " + err.Error())
+		return
+	}
+	if len(primary) == 1 {
+		f.EmailTo = primary[0]
+	}
+
+	cleanExtras, err := normalizeEmails(extras, f.EmailTo)
+	if err != nil {
+		fail("Additional notify address: " + err.Error())
 		return
 	}
 
@@ -388,34 +536,28 @@ func (h *AdminHandler) EditForm(w http.ResponseWriter, r *http.Request) {
 		default:
 			webhookFormat = "generic"
 		}
+		f.WebhookFormat = webhookFormat
 	} else {
-		webhookFormat = ""
+		f.WebhookFormat = ""
 	}
 
 	if !urlsafe.ConfiguredRedirect(redirect) {
-		h.renderFormEditError(w, r, id, name, emailTo, redirect, webhookURL, webhookFormat,
-			"Redirect must be a full http(s) URL or a path starting with /.")
+		fail("Redirect must be a full http(s) URL or a path starting with /.")
 		return
 	}
 
 	if webhookURL != "" && !urlsafe.HTTPScheme(webhookURL) {
-		h.renderFormEditError(w, r, id, name, emailTo, redirect, webhookURL, webhookFormat,
-			"Webhook URL must use http or https.")
+		fail("Webhook URL must use http or https.")
 		return
-	}
-
-	f := store.Form{
-		ID:            id,
-		Name:          name,
-		SpamThreshold: spamThreshold,
-		EmailTo:       emailTo,
-		Redirect:      redirect,
-		WebhookURL:    webhookURL,
-		WebhookFormat: webhookFormat,
 	}
 
 	if err := h.Store.UpdateForm(f); err != nil {
 		log.Printf("edit form: update %s error: %v", id, err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if err := h.Store.SetNotifyEmails(id, cleanExtras); err != nil {
+		log.Printf("edit form: set notify emails %s error: %v", id, err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}

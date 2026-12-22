@@ -217,6 +217,7 @@ input, textarea, select { font: inherit; }
 .btn-icon.sm { width: 30px; height: 30px; }
 .btn-block { width: 100%; }
 .btn-34    { height: 34px; }
+.btn-remove { font-size: 11.5px; padding-inline: 6px; }
 
 /* — tags ——————————————————————————————————————————————————————————————— */
 .tag {
@@ -236,7 +237,7 @@ input, textarea, select { font: inherit; }
 
 /* — forms —————————————————————————————————————————————————————————————— */
 .field { display: block; margin-bottom: 14px; }
-.field > label {
+.field > label:not(.check) {
   display: block;
   font-size: 12px;
   margin-bottom: 5px;
@@ -278,6 +279,55 @@ select.input { appearance: none; padding-right: 26px; }
 }
 .notice .i { color: var(--a-400); font-size: 16px; }
 .notice a { text-decoration: underline; margin-left: auto; white-space: nowrap; }
+
+/* An amber warning breaks the mono palette on purpose: spam filtering off is
+   the one state where nothing stands between the form and a public endpoint. */
+.notice-warn {
+  background: color-mix(in srgb, #d99a2b 14%, var(--color-surface));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, #d99a2b 55%, transparent);
+  color: #f0c477;
+}
+.notice-warn .i { color: #e8ad54; }
+
+/* A field and the icon button that resets it to its environment value. */
+.input-row { display: flex; align-items: center; gap: 6px; }
+.input-row .input { min-width: 0; flex: 1; }
+.input-row .btn-icon { flex: none; }
+
+/* Styled checkbox. A real input drives it so it posts and stays keyboard-
+   operable; the visible box is a sibling, not a native checkbox. */
+.check { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; cursor: pointer; }
+.check input { position: absolute; opacity: 0; width: 0; height: 0; pointer-events: none; }
+.check .box {
+  width: 15px; height: 15px; flex: none; border-radius: 4px;
+  border: 1.5px solid var(--color-divider);
+  display: inline-flex; align-items: center; justify-content: center;
+}
+.check:hover .box { border-color: var(--color-accent); }
+.check input:checked + .box { background: var(--color-accent); border-color: var(--color-accent); }
+.check input:checked + .box::after {
+  content: ""; width: 7px; height: 4px; margin-top: -2px;
+  border-left: 1.5px solid var(--color-bg);
+  border-bottom: 1.5px solid var(--color-bg);
+  transform: rotate(-45deg);
+}
+.check input:focus-visible + .box { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+
+/* Enable/disable pills. Checked means active; clicking one switches it off and
+   fades it. Real checkboxes keep the group postable without JavaScript. */
+.pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 9px; border-radius: 6px; font-size: 11px; cursor: pointer;
+  color: var(--a-100);
+  background: color-mix(in srgb, var(--color-accent) 16%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-accent) 45%, transparent);
+}
+.pill input { position: absolute; opacity: 0; width: 0; height: 0; pointer-events: none; }
+.pill:not(:has(input:checked)) {
+  opacity: .45; background: transparent; border-color: var(--color-divider);
+}
+.pill:hover { border-color: var(--color-accent); opacity: 1; }
+.pill:has(input:focus-visible) { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 
 .radio { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 13px; }
 .radio input, .seg-opt input { position: absolute; opacity: 0; width: 0; height: 0; pointer-events: none; }

@@ -292,6 +292,27 @@ func TestEditFormPost(t *testing.T) {
 	}
 }
 
+func TestEditFormRemovesNotifyEmails(t *testing.T) {
+	t.Parallel()
+	s, r := setupAdmin(t)
+	_ = s.CreateForm(store.Form{ID: "f1", Name: "Contact", EmailTo: "me@example.com"})
+	_ = s.SetNotifyEmails("f1", []string{"a@example.com", "b@example.com"})
+	// The Remove button deletes the row client-side, so only the surviving
+	// input is posted and the stored list is replaced on save.
+	form := url.Values{"name": {"Contact"}, "email_to": {"me@example.com"}, "notify_emails": {"a@example.com"}}
+	w := doAdminRequest(t, s, r, "POST", "/admin/forms/f1/edit", form.Encode())
+	if w.Code != http.StatusFound {
+		t.Fatalf("status = %d, want 302", w.Code)
+	}
+	got, err := s.ListNotifyEmails("f1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0] != "a@example.com" {
+		t.Errorf("ListNotifyEmails = %v, want [a@example.com]", got)
+	}
+}
+
 func TestEditFormEmptyName(t *testing.T) {
 	t.Parallel()
 	s, r := setupAdmin(t)

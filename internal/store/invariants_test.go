@@ -92,8 +92,11 @@ func TestEverySubmissionReadUsesTheSharedColumnList(t *testing.T) {
 						continue
 					}
 					// Aggregates and single-column probes read no Submission and
-					// have no columns to populate.
+					// have no columns to populate. json_each enumerates keys from
+					// the stored JSON, not a Submission row, so it has no held
+					// fields to zero either.
 					if strings.Contains(lower, "count(") ||
+						strings.Contains(lower, "json_each") ||
 						strings.Contains(lower, "select is_held") ||
 						strings.Contains(lower, "submissions_fts") && !strings.Contains(norm, "heldColumns") && strings.Contains(lower, "rowid") {
 						continue

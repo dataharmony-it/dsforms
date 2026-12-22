@@ -29,11 +29,36 @@
           <input class="input" name="name" value="{{.Form.Name}}" required>
         </label>
         <label class="field">
-          <span>Notify address</span>
+          <span>Primary notify address</span>
           <input class="input" type="email" name="email_to" value="{{.Form.EmailTo}}"
                  placeholder="you@example.com">
           <span class="form-hint">Leave empty to store submissions without emailing anyone.</span>
         </label>
+        <div class="field" id="notify-list">
+          <span>Additional notify addresses</span>
+          <span class="form-hint">Each address gets its own email; recipients do not see each other.</span>
+          <template id="notify-row-template">
+            <div class="notify-row input-row" style="margin-top:6px">
+              <input class="input" type="email" name="notify_emails" value="" placeholder="another@example.com">
+              <button class="btn btn-quiet btn-34 btn-remove" type="button" data-remove-row>Remove</button>
+            </div>
+          </template>
+          {{range .NotifyEmails}}
+          <div class="notify-row input-row" style="margin-top:6px">
+            <input class="input" type="email" name="notify_emails" value="{{.}}" placeholder="another@example.com">
+            <button class="btn btn-quiet btn-34 btn-remove" type="button" data-remove-row>Remove</button>
+          </div>
+          {{end}}
+          <div class="notify-row input-row" style="margin-top:6px">
+            <input class="input" type="email" name="notify_emails" value="" placeholder="another@example.com">
+            <button class="btn btn-quiet btn-34 btn-remove" type="button" data-remove-row>Remove</button>
+          </div>
+          <button class="btn btn-ghost" type="button" data-add-row
+                  data-list="notify-list" data-template="notify-row-template" data-input="input[type=email]"
+                  style="margin-top:6px;align-self:flex-start">
+            <svg class="i" style="font-size:14px"><use href="#ph-plus"/></svg>Add address
+          </button>
+        </div>
         <label class="field">
           <span>Redirect after submit</span>
           <input class="input" name="redirect" value="{{.Form.Redirect}}"
@@ -70,6 +95,7 @@
           <label class="seg-opt"><input type="radio" name="spam_threshold" value="9" {{if eq $t 9}}checked{{end}}><span>Lenient · 9</span></label>
           <label class="seg-opt"><input type="radio" name="spam_threshold" value="6" {{if eq $t 6}}checked{{end}}><span>Balanced · 6</span></label>
           <label class="seg-opt"><input type="radio" name="spam_threshold" value="4" {{if eq $t 4}}checked{{end}}><span>Strict · 4</span></label>
+          <label class="seg-opt"><input type="radio" name="spam_threshold" value="-1" {{if eq $t -1}}checked{{end}}><span>Off</span></label>
         </div>
 
         <!-- The weights are absolute constants, so moving the threshold changes
@@ -79,7 +105,58 @@
           <div><strong>Lenient · 9</strong> <span class="dim">— a lone link-markup hit (+6) no longer holds.</span></div>
           <div style="margin-top:5px"><strong>Balanced · 6</strong> <span class="dim">— one markup link holds; one keyword never does.</span></div>
           <div style="margin-top:5px"><strong>Strict · 4</strong> <span class="dim">— a lone keyword hit (+5) now holds on its own.</span></div>
+          <div style="margin-top:5px"><strong>Off</strong> <span class="dim">— skips content scoring; explicit block rules and sender validation still apply.</span></div>
         </div>
+
+        {{if .SpamOff}}
+        <div class="notice notice-warn" style="margin-top:10px">
+          <svg class="i"><use href="#ph-warning"/></svg>
+          <span><strong>Spam filtering is off.</strong> No incoming form is scored or held — abuse reaches you unchecked. Explicit block rules and sender validation still apply.</span>
+        </div>
+        {{end}}
+
+        {{if .Ignored}}
+        <div style="margin-top:10px">
+          <span class="card-meta">Fields to ignore when scoring spam</span>
+          <span class="form-hint">All fields are on by default. Click a field to switch it off and fade it — it is still stored, just not scored. Useful for machine-generated values such as a CAPTCHA token.</span>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">
+            {{range .Ignored}}
+            <input type="hidden" name="spam_observed_fields" value="{{.Name}}">
+            <label class="pill"><input type="checkbox" name="spam_field_active" value="{{.Name}}" {{if .Active}}checked{{end}}><span><code>{{.Name}}</code></span></label>
+            {{end}}
+          </div>
+        </div>
+        {{else}}
+        <div class="form-hint" style="margin-top:8px">Submit one test message to see this form's fields, then choose which to exclude from spam scoring.</div>
+        {{end}}
+      </div>
+
+      <div class="card elev-sm" style="margin-top:12px">
+        <span class="card-title">Notification email</span>
+        <p class="card-body" style="flex:none">
+          Customise the email sent on a new submission. Leave the text empty to use
+          the built-in defaults. Submitted values are escaped automatically.
+        </p>
+        <label class="field">
+          <span>Header</span>
+          <textarea class="input" name="notification_header" rows="2" placeholder="A new response arrived for this form.">{{.Form.NotificationHeader}}</textarea>
+        </label>
+        <label class="field">
+          <span>Message</span>
+          <textarea class="input" name="notification_message" rows="3" placeholder="Review it when you have a moment.">{{.Form.NotificationMessage}}</textarea>
+        </label>
+        {{if .Notified}}
+        <div class="field" style="margin-bottom:0">
+          <span>Fields to leave out of the notification</span>
+          <span class="form-hint">All fields are included by default. Click a field to switch it off and fade it — it will be stored but left out of the email.</span>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">
+            {{range .Notified}}
+            <input type="hidden" name="notification_observed_fields" value="{{.Name}}">
+            <label class="pill"><input type="checkbox" name="notification_field_active" value="{{.Name}}" {{if .Active}}checked{{end}}><span><code>{{.Name}}</code></span></label>
+            {{end}}
+          </div>
+        </div>
+        {{end}}
       </div>
 
       <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">

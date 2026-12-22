@@ -108,6 +108,7 @@ var navGroups = map[string]string{
 	"tokens":     "System",
 	"account":    "System",
 	"backups":    "System",
+	"settings":   "System",
 }
 
 // Shell builds the shell state for one request.

@@ -21,6 +21,7 @@ package urlsafe
 import (
 	"net/url"
 	"path"
+	"sort"
 	"strings"
 )
 
@@ -217,4 +218,30 @@ func origin(raw string) (string, bool) {
 
 func isDefaultPort(scheme, port string) bool {
 	return (scheme == "http" && port == "80") || (scheme == "https" && port == "443")
+}
+
+// CORSOrigins parses a comma-separated operator allowlist into canonical
+// scheme://host[:port] origins. Invalid entries — including "*", "null",
+// userinfo, paths and non-http schemes — are dropped rather than echoing back
+// as an Access-Control-Allow-Origin value. The result is deduplicated, sorted
+// and capped, so neither ENV nor the admin UI can hand the middleware an
+// unbounded map. Callers compare it against the browser's Origin header, which
+// already arrives in this canonical form.
+func CORSOrigins(raw string) []string {
+	parts := strings.Split(raw, ",")
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if len(out) >= 50 {
+			break
+		}
+		o, ok := origin(strings.TrimSpace(part))
+		if !ok || seen[o] {
+			continue
+		}
+		seen[o] = true
+		out = append(out, o)
+	}
+	sort.Strings(out)
+	return out
 }

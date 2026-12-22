@@ -428,6 +428,7 @@ func TestEveryCredentialTableIsEmptyInASnapshot(t *testing.T) {
 var dataTables = []string{
 	"users", "forms", "submissions", "spam_signals", "filter_rules",
 	"waitlists", "waitlist_entries", "broadcasts", "deliveries", "submissions_fts",
+	"settings", "form_notify_emails",
 }
 
 // TestEverySchemaTableIsClassified closes the gap the test above admits to: a

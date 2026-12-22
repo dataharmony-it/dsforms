@@ -82,8 +82,20 @@ type Form struct {
 	CreatedAt     time.Time
 
 	// SpamThreshold overrides the instance-wide threshold for this form.
-	// 0 means inherit — not "hold everything", which is why it is not nullable.
+	// 0 means inherit; -1 (screen.ThresholdOff) disables content scoring.
 	SpamThreshold int
+
+	// SpamIgnoredFields names submitted fields excluded from content scoring.
+	// Stored as a JSON array; empty means score every field.
+	SpamIgnoredFields []string
+
+	// Notification email settings. Empty header/message fall back to defaults
+	// in internal/mail. NotificationIgnoredFields names fields left out of the
+	// email; empty means include every field. Both field lists use the same
+	// "ignore" model as SpamIgnoredFields.
+	NotificationHeader        string
+	NotificationMessage       string
+	NotificationIgnoredFields []string
 }
 
 // FormSummary is a Form with its unread submission count.
@@ -237,9 +249,17 @@ CREATE TABLE IF NOT EXISTS forms (
     webhook_url    TEXT NOT NULL DEFAULT '',
     webhook_format TEXT NOT NULL DEFAULT '',
     created_at     DATETIME NOT NULL DEFAULT (datetime('now')),
-    -- Per-form spam sensitivity. 0 means inherit the instance default, not a
-    -- literal threshold of zero, which would hold every submission.
-    spam_threshold INTEGER NOT NULL DEFAULT 0
+    -- Per-form spam sensitivity. 0 means inherit the instance default, -1
+    -- disables content scoring; 1..20 are explicit thresholds.
+    spam_threshold INTEGER NOT NULL DEFAULT 0,
+    -- Exact submitted field names excluded from content scoring (JSON array).
+    spam_ignored_fields TEXT NOT NULL DEFAULT '',
+    -- Notification template overrides; empty falls back to the built-in default.
+    notification_header  TEXT NOT NULL DEFAULT '',
+    notification_message TEXT NOT NULL DEFAULT '',
+    -- Exact submitted field names excluded from the notification (JSON array).
+    -- Empty includes every field, matching the ignore model of spam_ignored_fields.
+    notification_ignored_fields TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS submissions (
@@ -440,6 +460,24 @@ CREATE TABLE IF NOT EXISTS deliveries (
 );
 CREATE INDEX IF NOT EXISTS idx_deliveries_status ON deliveries(status);
 CREATE INDEX IF NOT EXISTS idx_deliveries_broadcast_id ON deliveries(broadcast_id);
+
+-- settings holds instance-wide operator configuration. A row that is present
+-- overrides the matching environment variable — including an empty value,
+-- which is how the UI turns an ENV-supplied feature back off.
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL DEFAULT ''
+);
+
+-- form_notify_emails holds additional notification recipients. email_to on
+-- forms stays the primary/legacy address, so no existing row changes meaning.
+CREATE TABLE IF NOT EXISTS form_notify_emails (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    form_id TEXT NOT NULL REFERENCES forms(id) ON DELETE CASCADE,
+    email   TEXT NOT NULL,
+    UNIQUE(form_id, email)
+);
+CREATE INDEX IF NOT EXISTS idx_form_notify_emails_form_id ON form_notify_emails(form_id);
 `
 
 // runMigrations applies the schema to db. Safe to call on an existing DB (idempotent).
@@ -466,6 +504,10 @@ func runAlterMigrations(db *sql.DB) error {
 		// rather than NULL, matching the no-nullable-columns style of the rest
 		// of the schema.
 		"ALTER TABLE forms ADD COLUMN spam_threshold INTEGER NOT NULL DEFAULT 0",
+		"ALTER TABLE forms ADD COLUMN spam_ignored_fields TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE forms ADD COLUMN notification_header TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE forms ADD COLUMN notification_message TEXT NOT NULL DEFAULT ''",
+		"ALTER TABLE forms ADD COLUMN notification_ignored_fields TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE submissions ADD COLUMN is_held INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE submissions ADD COLUMN spam_score INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE submissions ADD COLUMN held_threshold INTEGER NOT NULL DEFAULT 0",
@@ -841,8 +883,9 @@ func (s *Store) CheckPassword(username, password string) (User, error) {
 // CreateForm creates a new form.
 func (s *Store) CreateForm(f Form) error {
 	_, err := s.conn().Exec(
-		"INSERT INTO forms (id, name, email_to, redirect, webhook_url, webhook_format, spam_threshold) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		"INSERT INTO forms (id, name, email_to, redirect, webhook_url, webhook_format, spam_threshold, spam_ignored_fields, notification_header, notification_message, notification_ignored_fields) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 		f.ID, f.Name, f.EmailTo, f.Redirect, f.WebhookURL, f.WebhookFormat, f.SpamThreshold,
+		encodeIgnoredFields(f.SpamIgnoredFields), f.NotificationHeader, f.NotificationMessage, encodeIgnoredFields(f.NotificationIgnoredFields),
 	)
 	if err != nil {
 		return fmt.Errorf("create form: %w", err)
@@ -853,10 +896,14 @@ func (s *Store) CreateForm(f Form) error {
 // GetForm returns a form by ID.
 func (s *Store) GetForm(id string) (Form, error) {
 	var f Form
+	var rawIgnored, rawNotified string
 	err := s.conn().QueryRow(
-		"SELECT id, name, email_to, redirect, webhook_url, webhook_format, created_at, spam_threshold FROM forms WHERE id = ?",
+		"SELECT id, name, email_to, redirect, webhook_url, webhook_format, created_at, spam_threshold, spam_ignored_fields, notification_header, notification_message, notification_ignored_fields FROM forms WHERE id = ?",
 		id,
-	).Scan(&f.ID, &f.Name, &f.EmailTo, &f.Redirect, &f.WebhookURL, &f.WebhookFormat, &f.CreatedAt, &f.SpamThreshold)
+	).Scan(&f.ID, &f.Name, &f.EmailTo, &f.Redirect, &f.WebhookURL, &f.WebhookFormat, &f.CreatedAt, &f.SpamThreshold,
+		&rawIgnored, &f.NotificationHeader, &f.NotificationMessage, &rawNotified)
+	f.SpamIgnoredFields = decodeIgnoredFields(rawIgnored)
+	f.NotificationIgnoredFields = decodeIgnoredFields(rawNotified)
 	if err != nil {
 		return Form{}, fmt.Errorf("get form: %w", err)
 	}
@@ -872,6 +919,7 @@ func (s *Store) ListForms(scope FormScope) ([]FormSummary, error) {
 	scopeClause, scopeArgs := scope.clause("f.id")
 	rows, err := s.conn().Query(`
 		SELECT f.id, f.name, f.email_to, f.redirect, f.webhook_url, f.webhook_format, f.created_at, f.spam_threshold,
+		       f.spam_ignored_fields, f.notification_header, f.notification_message, f.notification_ignored_fields,
 		       COUNT(CASE WHEN s.read = 0 AND s.is_held = 0 THEN 1 END) as unread_count
 		FROM forms f
 		LEFT JOIN submissions s ON s.form_id = f.id
@@ -887,9 +935,13 @@ func (s *Store) ListForms(scope FormScope) ([]FormSummary, error) {
 	var forms []FormSummary
 	for rows.Next() {
 		var fs FormSummary
-		if err := rows.Scan(&fs.ID, &fs.Name, &fs.EmailTo, &fs.Redirect, &fs.WebhookURL, &fs.WebhookFormat, &fs.CreatedAt, &fs.SpamThreshold, &fs.UnreadCount); err != nil {
+		var rawIgnored, rawNotified string
+		if err := rows.Scan(&fs.ID, &fs.Name, &fs.EmailTo, &fs.Redirect, &fs.WebhookURL, &fs.WebhookFormat, &fs.CreatedAt, &fs.SpamThreshold,
+			&rawIgnored, &fs.NotificationHeader, &fs.NotificationMessage, &rawNotified, &fs.UnreadCount); err != nil {
 			return nil, fmt.Errorf("list forms: %w", err)
 		}
+		fs.SpamIgnoredFields = decodeIgnoredFields(rawIgnored)
+		fs.NotificationIgnoredFields = decodeIgnoredFields(rawNotified)
 		forms = append(forms, fs)
 	}
 	if err := rows.Err(); err != nil {
@@ -901,8 +953,9 @@ func (s *Store) ListForms(scope FormScope) ([]FormSummary, error) {
 // UpdateForm updates a form's fields.
 func (s *Store) UpdateForm(f Form) error {
 	_, err := s.conn().Exec(
-		"UPDATE forms SET name = ?, email_to = ?, redirect = ?, webhook_url = ?, webhook_format = ?, spam_threshold = ? WHERE id = ?",
-		f.Name, f.EmailTo, f.Redirect, f.WebhookURL, f.WebhookFormat, f.SpamThreshold, f.ID,
+		"UPDATE forms SET name = ?, email_to = ?, redirect = ?, webhook_url = ?, webhook_format = ?, spam_threshold = ?, spam_ignored_fields = ?, notification_header = ?, notification_message = ?, notification_ignored_fields = ? WHERE id = ?",
+		f.Name, f.EmailTo, f.Redirect, f.WebhookURL, f.WebhookFormat, f.SpamThreshold,
+		encodeIgnoredFields(f.SpamIgnoredFields), f.NotificationHeader, f.NotificationMessage, encodeIgnoredFields(f.NotificationIgnoredFields), f.ID,
 	)
 	if err != nil {
 		return fmt.Errorf("update form: %w", err)

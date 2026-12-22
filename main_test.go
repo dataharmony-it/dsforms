@@ -80,6 +80,70 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
+func TestCORSMiddleware(t *testing.T) {
+	t.Parallel()
+
+	allowed := map[string]bool{"https://good.example": true}
+	r := newRouter(alwaysHealthy, nil, func() map[string]bool { return allowed })
+
+	// The middleware runs before routing, so headers can be asserted even
+	// though these test routers have no /f/ handler behind them.
+	check := func(method, origin string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/f/form1", nil)
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		return w
+	}
+
+	w := check("POST", "https://good.example")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://good.example" {
+		t.Errorf("allowed origin ACAO = %q", got)
+	}
+	if got := w.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+		t.Errorf("Vary = %q, want Origin", got)
+	}
+
+	w = check("POST", "https://evil.example")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("disallowed origin got ACAO %q", got)
+	}
+	if got := w.Header().Get("Vary"); !strings.Contains(got, "Origin") {
+		t.Errorf("disallowed branch Vary = %q, want Origin", got)
+	}
+
+	w = check("OPTIONS", "https://good.example")
+	if w.Code != http.StatusNoContent {
+		t.Errorf("preflight status = %d, want 204", w.Code)
+	}
+	if got := w.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
+		t.Errorf("preflight methods = %q", got)
+	}
+
+	// The closure is resolved per request: changing it takes effect without
+	// rebuilding the router — the whole point of the DB override.
+	allowed = map[string]bool{"https://new.example": true}
+	w = check("POST", "https://good.example")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("stale origin still allowed after re-read: %q", got)
+	}
+	w = check("POST", "https://new.example")
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "https://new.example" {
+		t.Errorf("new origin not allowed after re-read: %q", got)
+	}
+
+	// CORS headers must not leak to admin routes.
+	req := httptest.NewRequest("POST", "/admin/settings", nil)
+	req.Header.Set("Origin", "https://good.example")
+	w = httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("admin route got ACAO %q", got)
+	}
+}
+
 func TestSecurityHeaders(t *testing.T) {
 	t.Parallel()
 	r := newRouter(alwaysHealthy, nil)

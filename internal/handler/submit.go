@@ -39,12 +39,29 @@ type WebhookSender interface {
 //
 // Callers run this in a goroutine (via safe.Do): nothing here may block the
 // response.
-func deliver(ctx string, n Notifier, wh WebhookSender, form store.Form, sub store.Submission) (emailed bool) {
-	if form.EmailTo != "" && n != nil {
-		if err := n.SendNotification(form, sub); err != nil {
-			log.Printf("%s: email failed for submission %s: %v", ctx, sub.ID, err)
-		} else {
-			emailed = true
+func deliver(ctx string, n Notifier, wh WebhookSender, form store.Form, sub store.Submission, notifyEmails []string) (emailed bool) {
+	// One email per address, never a combined To: header: recipients must not
+	// see each other's addresses. form.EmailTo stays the primary/legacy address;
+	// extra addresses come from form_notify_emails.
+	addresses := make([]string, 0, len(notifyEmails)+1)
+	if form.EmailTo != "" {
+		addresses = append(addresses, form.EmailTo)
+	}
+	for _, addr := range notifyEmails {
+		if addr == "" || addr == form.EmailTo {
+			continue
+		}
+		addresses = append(addresses, addr)
+	}
+	if n != nil {
+		for _, addr := range addresses {
+			f := form
+			f.EmailTo = addr
+			if err := n.SendNotification(f, sub); err != nil {
+				log.Printf("%s: email failed for %s on submission %s: %v", ctx, addr, sub.ID, err)
+			} else {
+				emailed = true
+			}
 		}
 	}
 	if form.WebhookURL != "" && wh != nil {
@@ -71,6 +88,7 @@ type SubmitStore interface {
 	GetForm(id string) (store.Form, error)
 	IncrementRuleHits(id string) error
 	ListFilterRules() ([]screen.Rule, error)
+	ListNotifyEmails(formID string) ([]string, error)
 }
 
 // SubmitHandler handles form submissions via POST /f/{formID}.
@@ -214,11 +232,13 @@ func (h *SubmitHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		log.Printf("submit: form %s: reading filter rules: %v", formID, err)
 	}
 	v := h.Screener.Decide(screen.Input{
-		FormID:    formID,
-		Fields:    data,
-		IP:        ip,
-		Rules:     rules,
-		Threshold: h.effectiveThreshold(form),
+		FormID:        formID,
+		Fields:        data,
+		IP:            ip,
+		Rules:         rules,
+		Threshold:     h.effectiveThreshold(form),
+		Disabled:      form.SpamThreshold == screen.ThresholdOff,
+		IgnoredFields: screen.NormalizeIgnoredFields(form.SpamIgnoredFields),
 	})
 	// The threshold comes back from the verdict, not from the local: Decide
 	// clamps, and persisting the unclamped value would record a bar the
@@ -311,8 +331,15 @@ func (h *SubmitHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Reading extra recipients is best-effort: a failure must not discard the
+	// submission we just stored. The primary address still gets the email.
+	notifyEmails, err := h.Store.ListNotifyEmails(formID)
+	if err != nil {
+		log.Printf("submit: form %s: reading notify emails: %v", formID, err)
+	}
+
 	ctx := "submit: form " + formID
-	go safe.Do(ctx, func() { deliver(ctx, h.Notifier, h.Webhook, form, sub) })
+	go safe.Do(ctx, func() { deliver(ctx, h.Notifier, h.Webhook, form, sub, notifyEmails) })
 
 	respondSuccess(w, r, formID, redirectURL)
 }

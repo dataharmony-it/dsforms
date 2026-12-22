@@ -23,6 +23,12 @@ type Config struct {
 	SMTPPass string
 	SMTPFrom string
 
+	// SMTPTLSMode selects how the connection is secured: auto (implicit TLS on
+	// 465, STARTTLS otherwise), none, starttls or implicit. SMTPInsecureTLS is
+	// the explicit opt-out from certificate verification for internal relays.
+	SMTPTLSMode     string
+	SMTPInsecureTLS bool
+
 	RateBurst     int
 	RatePerMinute int
 
@@ -98,6 +104,8 @@ func Load() Config {
 		SMTPUser:             os.Getenv("SMTP_USER"),
 		SMTPPass:             os.Getenv("SMTP_PASS"),
 		SMTPFrom:             os.Getenv("SMTP_FROM"),
+		SMTPTLSMode:          smtpTLSMode(),
+		SMTPInsecureTLS:      envOrBool("SMTP_INSECURE_TLS", false),
 		RateBurst:            envOrInt("RATE_BURST", 5),
 		RatePerMinute:        envOrInt("RATE_PER_MINUTE", 6),
 		BroadcastThrottleMs:  envOrInt("BROADCAST_THROTTLE_MS", 200),
@@ -180,6 +188,22 @@ func envOrBool(key string, fallback bool) bool {
 		panic(fmt.Sprintf("environment variable %s must be true or false, got %q", key, v))
 	}
 	return b
+}
+
+// smtpTLSMode resolves SMTP_TLS. A malformed value is a refusal to start, like
+// a malformed integer: an operator who asks for "implicit" must not silently
+// get plaintext.
+func smtpTLSMode() string {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("SMTP_TLS")))
+	if v == "" {
+		return "auto"
+	}
+	switch v {
+	case "auto", "none", "starttls", "implicit":
+		return v
+	default:
+		panic(fmt.Sprintf("environment variable SMTP_TLS must be auto, none, starttls or implicit, got %q", v))
+	}
 }
 
 // spamThreshold resolves SPAM_THRESHOLD. envOrInt only treats an empty string

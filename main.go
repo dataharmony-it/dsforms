@@ -32,6 +32,7 @@ import (
 	"github.com/barancezayirli/dsforms/internal/safe"
 	"github.com/barancezayirli/dsforms/internal/screen"
 	"github.com/barancezayirli/dsforms/internal/store"
+	"github.com/barancezayirli/dsforms/internal/urlsafe"
 	"github.com/barancezayirli/dsforms/internal/webhook"
 	"github.com/go-chi/chi/v5"
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
@@ -49,6 +50,7 @@ var (
 	_ handler.ConfirmationMailer = (*mail.Mailer)(nil)
 	_ handler.DigestMailer       = (*mail.Mailer)(nil)
 	_ broadcaster.Mailer         = (*mail.Mailer)(nil)
+	_ mail.SettingsReader        = (*store.Store)(nil)
 
 	_ handler.WebhookSender     = (*webhook.Sender)(nil)
 	_ handler.BroadcastNotifier = (*broadcaster.Worker)(nil)
@@ -75,6 +77,7 @@ var (
 	_ handler.DigestStore         = (*store.Store)(nil)
 	_ handler.TokensStore         = (*store.Store)(nil)
 	_ handler.OAuthStore          = (*store.Store)(nil)
+	_ handler.SettingsStore       = (*store.Store)(nil)
 
 	// backup.Import swaps the database file underneath the process; it names the
 	// two methods that takes rather than importing store at all.
@@ -142,6 +145,7 @@ var basePages = []string{
 	"backups.html", "waitlists.html", "waitlist_new.html", "waitlist_edit.html",
 	"waitlist_detail.html", "broadcast_new.html", "broadcast_detail.html",
 	"quarantine.html", "rules.html", "home.html", "search.html", "tokens.html", "token_new.html",
+	"settings.html",
 }
 
 var standalonePages = []string{"login.html", "success.html", "404.html", "500.html", "oauth_consent.html"}
@@ -252,7 +256,10 @@ type healthCheck func(context.Context) error
 // package-level variable assigned later instead, which every router in the
 // process shared. Production builds one router, so only tests saw another
 // router's page, and they raced on the variable.
-func newRouter(healthy healthCheck, templates map[string]*template.Template) *chi.Mux {
+// allowedCORS, when supplied, resolves the current origin allowlist per
+// request so an admin save takes effect without rebuilding the router. Tests
+// that do not care about CORS omit it and get no headers.
+func newRouter(healthy healthCheck, templates map[string]*template.Template, allowedCORS ...func() map[string]bool) *chi.Mux {
 	r := chi.NewRouter()
 
 	render := func(w http.ResponseWriter, name string, status int, fallback string) {
@@ -311,27 +318,27 @@ func newRouter(healthy healthCheck, templates map[string]*template.Template) *ch
 	// Off unless CORS_ORIGIN names at least one; comma-separated for several.
 	// The header is echoed per request rather than sent as the raw list,
 	// because Access-Control-Allow-Origin accepts one origin, not a list.
-	if raw := os.Getenv("CORS_ORIGIN"); raw != "" {
-		allowed := make(map[string]bool)
-		for _, o := range strings.Split(raw, ",") {
-			if o = strings.TrimSpace(o); o != "" {
-				allowed[o] = true
-			}
-		}
+	if len(allowedCORS) > 0 && allowedCORS[0] != nil {
+		resolve := allowedCORS[0]
 		r.Use(func(next http.Handler) http.Handler {
 			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if !strings.HasPrefix(r.URL.Path, "/f/") && !strings.HasPrefix(r.URL.Path, "/w/") {
 					next.ServeHTTP(w, r)
 					return
 				}
+				// Vary on both branches: a shared cache must not serve an
+				// allowed response to a request from a different origin.
+				w.Header().Add("Vary", "Origin")
 				origin := r.Header.Get("Origin")
+				allowed := resolve()
 				if !allowed[origin] {
 					next.ServeHTTP(w, r)
 					return
 				}
 				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Add("Vary", "Origin")
 				if r.Method == http.MethodOptions {
+					w.Header().Add("Vary", "Access-Control-Request-Method")
+					w.Header().Add("Vary", "Access-Control-Request-Headers")
 					w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 					w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Accept")
 					w.Header().Set("Access-Control-Max-Age", "86400")
@@ -1059,19 +1066,28 @@ func main() {
 
 	var mailer handler.Notifier
 	var sendMailer *mail.Mailer
-	if cfg.SMTPHost != "" && cfg.SMTPFrom != "" {
-		sendMailer = &mail.Mailer{
-			Host:    cfg.SMTPHost,
-			Port:    cfg.SMTPPort,
-			User:    cfg.SMTPUser,
-			Pass:    cfg.SMTPPass,
-			From:    cfg.SMTPFrom,
-			BaseURL: cfg.BaseURL,
-		}
-		mailer = sendMailer
+
+	// The mailer reads instance settings on every send, so SMTP configured in
+	// the admin UI applies without a restart. It is constructed even when ENV
+	// has no SMTP at all — that is the whole point of the UI override. Send
+	// reports a clear error when no host is configured and a form actually has a
+	// notify address; an instance with no notify addresses sends nothing.
+	sendMailer = &mail.Mailer{
+		Host:        cfg.SMTPHost,
+		Port:        cfg.SMTPPort,
+		User:        cfg.SMTPUser,
+		Pass:        cfg.SMTPPass,
+		From:        cfg.SMTPFrom,
+		BaseURL:     cfg.BaseURL,
+		TLSMode:     cfg.SMTPTLSMode,
+		InsecureTLS: cfg.SMTPInsecureTLS,
+		Settings:    s,
+	}
+	mailer = sendMailer
+	if sendMailer.Configured() {
 		log.Printf("email notifications enabled (SMTP: %s)", cfg.SMTPHost)
 	} else {
-		log.Println("email notifications disabled (SMTP_HOST or SMTP_FROM not set)")
+		log.Println("email notifications not configured; set SMTP at /admin/settings")
 	}
 
 	// Clear any restore uploads left behind by a process that died mid-swap.
@@ -1209,6 +1225,20 @@ func routes(d serverDeps) *chi.Mux {
 		DefaultThreshold: d.cfg.SpamThreshold,
 	}
 	adminHandler := &handler.AdminHandler{Base: base, Store: d.store, Webhook: d.webhook}
+	settingsHandler := &handler.SettingsHandler{
+		Base:  base,
+		Store: d.store,
+		Env: handler.SettingsEnv{
+			CORSOrigins:     os.Getenv("CORS_ORIGIN"),
+			SMTPHost:        d.cfg.SMTPHost,
+			SMTPPort:        d.cfg.SMTPPort,
+			SMTPUser:        d.cfg.SMTPUser,
+			SMTPPass:        d.cfg.SMTPPass,
+			SMTPFrom:        d.cfg.SMTPFrom,
+			SMTPTLSMode:     d.cfg.SMTPTLSMode,
+			SMTPInsecureTLS: d.cfg.SMTPInsecureTLS,
+		},
+	}
 	usersHandler := &handler.UsersHandler{Base: base, Store: d.store}
 	// Reachable whether or not MCP is switched on: an operator should be able to
 	// prepare a token before turning the endpoint on, and to revoke one after
@@ -1226,7 +1256,7 @@ func routes(d serverDeps) *chi.Mux {
 		Store:   d.store,
 		BaseURL: d.cfg.BaseURL,
 	}
-	if d.sendMailer != nil {
+	if d.sendMailer != nil && d.sendMailer.Configured() {
 		waitlistSubmitHandler.Mailer = d.sendMailer
 	}
 
@@ -1234,7 +1264,7 @@ func routes(d serverDeps) *chi.Mux {
 
 	// Daily quarantine digest. Opt-in via DIGEST_TO, and silently inert without
 	// SMTP — the only background timer this redesign adds.
-	if d.sendMailer != nil && d.cfg.DigestTo != "" {
+	if d.sendMailer != nil && d.sendMailer.Configured() && d.cfg.DigestTo != "" {
 		digest := &handler.Digest{
 			Store:     d.store,
 			Mailer:    d.sendMailer,
@@ -1248,6 +1278,23 @@ func routes(d serverDeps) *chi.Mux {
 		// Otherwise an operator who sets DIGEST_TO waits days for a mail that
 		// was never going to arrive, with nothing in the log to explain it.
 		log.Printf("quarantine digest disabled: DIGEST_TO is set but SMTP is not configured")
+	}
+
+	// CORS allowlist: the DB row wins when present (including an empty value,
+	// which turns CORS off), otherwise CORS_ORIGIN from the environment. Parsed
+	// per request so saving in the UI takes effect without a restart.
+	corsOrigins := func() map[string]bool {
+		raw := os.Getenv("CORS_ORIGIN")
+		if v, found, err := d.store.GetSetting("cors_origins"); err == nil && found {
+			raw = v
+		} else if err != nil {
+			log.Printf("cors: read setting: %v", err)
+		}
+		out := make(map[string]bool)
+		for _, o := range urlsafe.CORSOrigins(raw) {
+			out[o] = true
+		}
+		return out
 	}
 
 	r := newRouter(func(ctx context.Context) error {
@@ -1265,7 +1312,7 @@ func routes(d serverDeps) *chi.Mux {
 		// failed restore.
 		var ok int
 		return d.store.DB().QueryRowContext(ctx, "SELECT 1").Scan(&ok)
-	}, d.templates)
+	}, d.templates, corsOrigins)
 	r.With(rateLimitMiddleware(limiter)).Post("/f/{formID}", submitHandler.Handle)
 	r.With(rateLimitMiddleware(limiter)).Post("/w/{waitlistID}", waitlistSubmitHandler.Handle)
 
@@ -1332,6 +1379,8 @@ func routes(d serverDeps) *chi.Mux {
 		r.Post("/admin/tokens/grants/{id}/delete", tokensHandler.RevokeGrant)
 		r.Get("/admin/account", usersHandler.AccountPage)
 		r.Post("/admin/account/password", usersHandler.UpdatePassword)
+		r.Get("/admin/settings", settingsHandler.SettingsPage)
+		r.Post("/admin/settings", settingsHandler.SaveSettings)
 		r.Get("/admin/backups", backupHandler.Page)
 		r.Get("/admin/backups/export", backupHandler.Export)
 		r.Post("/admin/backups/import", backupHandler.Import)

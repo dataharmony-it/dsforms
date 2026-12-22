@@ -61,6 +61,7 @@ var basePageNames = []string{
 	"backups.html", "waitlists.html", "waitlist_new.html", "waitlist_edit.html",
 	"waitlist_detail.html", "broadcast_new.html", "broadcast_detail.html",
 	"quarantine.html", "rules.html", "home.html", "search.html", "tokens.html", "token_new.html",
+	"settings.html",
 }
 
 // TestBasePagesExecuteWithTheirRealData is the coverage the parse tests cannot
@@ -150,8 +151,16 @@ func populatedPageData() map[string]any {
 		"dashboard.html": dashboardData{PageData: shell, TotalForms: 1, TotalUnread: 3, TotalAll: 9,
 			Cards: []formCard{{Form: form, Total: 9, Unread: 3, Held: 1,
 				Spark: Sparkline([]int{1, 4, 2}, sparkWidth, formSparkHeight, 3)}}},
-		"form_new.html":  formNewData{PageData: shell, Form: form, Error: "bad"},
-		"form_edit.html": formEditData{PageData: shell, Form: form, BaseURL: "https://x.example", Error: "bad"},
+		"form_new.html": formNewData{PageData: shell, Form: form, Error: "bad"},
+		"form_edit.html": formEditData{PageData: shell, Form: form, BaseURL: "https://x.example", Error: "bad",
+			NotifyEmails: []string{"other@example.com"},
+			Ignored:      []fieldOption{{Name: "cf-turnstile-response", Active: true}, {Name: "gibberish"}},
+			Notified:     []fieldOption{{Name: "email", Active: true}, {Name: "message"}},
+			SpamOff:      true},
+		"settings.html": settingsData{PageData: shell, Error: "bad",
+			SettingsEnv: SettingsEnv{CORSOrigins: "https://example.com", SMTPHost: "smtp.example.com",
+				SMTPPort: 587, SMTPFrom: "DSForms <noreply@example.com>", SMTPTLSMode: "auto"},
+			Origins: []string{"https://example.com"}},
 		"form_detail.html": formDetailData{PageData: shell, Form: form,
 			Submissions: []store.Submission{sub, hiddenSub}, TotalCount: 612, UnreadCount: 3,
 			HeldCount: 1, HeldUnknown: false, Pager: pager},
@@ -259,9 +268,12 @@ var pageMarkers = map[string][]string{
 	// No populated/empty split: these render the same shape whatever the data,
 	// so a marker would pin nothing. Stated rather than omitted, so the next
 	// person adding a page has to make the same decision explicitly.
-	"backups.html":       {}, // one conditional, on DB.Size, which the shell sets
-	"form_new.html":      {}, // a form; no collections
-	"form_edit.html":     {}, // a form; no collections
+	"backups.html":  {}, // one conditional, on DB.Size, which the shell sets
+	"form_new.html": {}, // a form; no collections
+	"form_edit.html": {"other@example.com", "cf-turnstile-response", "Fields to ignore when scoring spam",
+		"Fields to leave out of the notification", "Spam filtering is off", "pill"},
+	"settings.html": {"smtp.example.com", "https://example.com", "Skip TLS certificate verification",
+		"Add origin", "Reset to environment"},
 	"account.html":       {}, // a form
 	"users_new.html":     {}, // a form
 	"waitlist_new.html":  {}, // a form

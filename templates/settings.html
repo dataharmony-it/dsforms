@@ -1,0 +1,143 @@
+{{template "base" .}}
+
+{{define "content"}}
+<div class="page-head">
+  <h4>Instance settings</h4>
+  <span class="muted" style="font-size:13px">Saved here overrides the environment; changes apply to the next submission.</span>
+</div>
+
+{{if .Error}}
+<div class="notice"><svg class="i"><use href="#ph-warning"/></svg><span>{{.Error}}</span></div>
+{{end}}
+
+<form method="POST" action="/admin/settings" style="max-width:680px">
+  <div class="card elev-sm">
+    <span class="card-title">Cross-origin requests</span>
+    <p class="card-body" style="flex:none">
+      Origins allowed to read submission responses from <code>/f/</code> and <code>/w/</code>.
+      Add each full origin separately, e.g. <code>https://example.com</code>. No origins means CORS is off.
+    </p>
+    <div class="field" id="origin-list" style="margin-bottom:0">
+      <span class="input-row" style="justify-content:space-between">
+        <span>Allowed origins</span>
+        <button class="btn btn-ghost btn-34" type="submit" name="reset_cors_origins" value="1"
+                title="Reset to environment" aria-label="Reset allowed origins to environment">
+          <svg class="i" style="font-size:14px"><use href="#ph-arrow-u-up-left"/></svg>Reset to environment
+        </button>
+      </span>
+      <template id="origin-row-template">
+        <div class="origin-row input-row" style="margin-top:6px">
+          <input class="input" name="cors_origins" value="" placeholder="https://example.com">
+          <button class="btn btn-quiet btn-34 btn-remove" type="button" data-remove-row>Remove</button>
+        </div>
+      </template>
+      {{range .Origins}}
+      <div class="origin-row input-row" style="margin-top:6px">
+        <input class="input" name="cors_origins" value="{{.}}" placeholder="https://example.com">
+        <button class="btn btn-quiet btn-34 btn-remove" type="button" data-remove-row>Remove</button>
+      </div>
+      {{end}}
+      <div class="origin-row input-row" style="margin-top:6px">
+        <input class="input" name="cors_origins" value="" placeholder="https://example.com">
+        <button class="btn btn-quiet btn-34 btn-remove" type="button" data-remove-row>Remove</button>
+      </div>
+      <button class="btn btn-ghost" type="button" data-add-row
+              data-list="origin-list" data-template="origin-row-template" data-input="input[name=cors_origins]"
+              style="margin-top:6px;align-self:flex-start">
+        <svg class="i" style="font-size:14px"><use href="#ph-plus"/></svg>Add origin
+      </button>
+    </div>
+  </div>
+
+  <div class="card elev-sm" style="margin-top:12px">
+    <span class="card-title">SMTP</span>
+    <p class="card-body" style="flex:none">
+      These values are used for submission notifications, waitlist confirmations
+      and broadcasts. A saved value wins over the environment variable of the same name.
+    </p>
+
+    <label class="field">
+      <span>Host</span>
+      <span class="input-row">
+        <input class="input" name="smtp_host" value="{{.SMTPHost}}" placeholder="smtp.example.com">
+        <button class="btn btn-icon sm btn-quiet" type="submit" name="reset_smtp_host" value="1"
+                title="Reset to environment" aria-label="Reset host to environment">
+          <svg class="i" style="font-size:15px"><use href="#ph-arrow-u-up-left"/></svg>
+        </button>
+      </span>
+    </label>
+    <label class="field">
+      <span>Port</span>
+      <span class="input-row">
+        <input class="input" type="number" name="smtp_port" value="{{.SMTPPort}}" min="1" max="65535">
+        <button class="btn btn-icon sm btn-quiet" type="submit" name="reset_smtp_port" value="1"
+                title="Reset to environment" aria-label="Reset port to environment">
+          <svg class="i" style="font-size:15px"><use href="#ph-arrow-u-up-left"/></svg>
+        </button>
+      </span>
+      <span class="form-hint">465 uses TLS from the first byte; 587 uses STARTTLS.</span>
+    </label>
+    <label class="field">
+      <span>User</span>
+      <span class="input-row">
+        <input class="input" name="smtp_user" value="{{.SMTPUser}}" autocomplete="off">
+        <button class="btn btn-icon sm btn-quiet" type="submit" name="reset_smtp_user" value="1"
+                title="Reset to environment" aria-label="Reset user to environment">
+          <svg class="i" style="font-size:15px"><use href="#ph-arrow-u-up-left"/></svg>
+        </button>
+      </span>
+    </label>
+    <label class="field">
+      <span>Password</span>
+      <span class="input-row">
+        <input class="input" type="password" name="smtp_pass" value="{{.SMTPPass}}" autocomplete="new-password">
+        <button class="btn btn-icon sm btn-quiet" type="submit" name="reset_smtp_pass" value="1"
+                title="Reset to environment" aria-label="Reset password to environment">
+          <svg class="i" style="font-size:15px"><use href="#ph-arrow-u-up-left"/></svg>
+        </button>
+      </span>
+    </label>
+    <label class="field">
+      <span>From address</span>
+      <span class="input-row">
+        <input class="input" name="smtp_from" value="{{.SMTPFrom}}" placeholder="DSForms &lt;noreply@example.com&gt;">
+        <button class="btn btn-icon sm btn-quiet" type="submit" name="reset_smtp_from" value="1"
+                title="Reset to environment" aria-label="Reset from address to environment">
+          <svg class="i" style="font-size:15px"><use href="#ph-arrow-u-up-left"/></svg>
+        </button>
+      </span>
+      <span class="form-hint">The address part is used as the envelope sender for SPF and DMARC.</span>
+    </label>
+    <label class="field">
+      <span>TLS mode</span>
+      <span class="input-row">
+        <select class="input" name="smtp_tls">
+          <option value="auto" {{if eq .SMTPTLSMode "auto"}}selected{{end}}>Auto (465 implicit, otherwise STARTTLS)</option>
+          <option value="implicit" {{if eq .SMTPTLSMode "implicit"}}selected{{end}}>Implicit TLS</option>
+          <option value="starttls" {{if eq .SMTPTLSMode "starttls"}}selected{{end}}>STARTTLS required</option>
+          <option value="none" {{if eq .SMTPTLSMode "none"}}selected{{end}}>None (local relay only)</option>
+        </select>
+        <button class="btn btn-icon sm btn-quiet" type="submit" name="reset_smtp_tls" value="1"
+                title="Reset to environment" aria-label="Reset TLS mode to environment">
+          <svg class="i" style="font-size:15px"><use href="#ph-arrow-u-up-left"/></svg>
+        </button>
+      </span>
+    </label>
+    <div class="field" style="display:flex;flex-direction:column;align-items:flex-start;margin-bottom:0">
+      <label class="check">
+        <input type="checkbox" name="smtp_insecure_tls" value="1" {{if .SMTPInsecureTLS}}checked{{end}}>
+        <span class="box"></span>Skip TLS certificate verification
+      </label>
+      <button class="btn btn-ghost btn-34" type="submit" name="reset_smtp_insecure_tls" value="1"
+              title="Reset to environment" aria-label="Reset TLS verification to environment" style="margin-top:6px">
+        <svg class="i" style="font-size:14px"><use href="#ph-arrow-u-up-left"/></svg>Reset to environment
+      </button>
+      <span class="form-hint">Only for internal relays with a self-signed certificate. Credentials are exposed to a man-in-the-middle if you enable this.</span>
+    </div>
+  </div>
+
+  <button class="btn btn-primary" type="submit" style="margin-top:12px">
+    <svg class="i" style="font-size:15px"><use href="#ph-check"/></svg>Save settings
+  </button>
+</form>
+{{end}}
